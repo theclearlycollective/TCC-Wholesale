@@ -364,6 +364,7 @@ input.bad,select.bad,textarea.bad{border-color:var(--err)}
   <!-- =================== STEP 5 — REVIEW =================== -->
   <section class="step narrow" data-step="5">
     <h2>Your Order</h2>
+    <div class="alert alert--warn" id="reorderNote"></div>
     <div class="review">
       <dl style="margin:0">
         <div class="pair"><dt>Store</dt><dd id="r_store"></dd></div>
@@ -379,6 +380,7 @@ input.bad,select.bad,textarea.bad{border-color:var(--err)}
         <div class="pair"><dt>Merchandising</dt><dd id="r_merch"></dd></div>
       </dl>
     </div>
+    <p class="center" style="margin:-8px 0 22px"><button type="button" class="linkbtn" id="editPieces">Change pieces or quantities</button></p>
     <p class="fieldnote">Subtotal excludes shipping and any applicable duties. Final pricing is confirmed on your invoice.</p>
   </section>
 
@@ -930,6 +932,7 @@ var CONFIG = {
       host.appendChild(section);
     });
     buildFilters(types);
+    if (reorderPending) applyReorderItems();
   }
 
   /* ---------- product picker ----------
@@ -1778,7 +1781,7 @@ var CONFIG = {
     $("backBtn").classList.toggle("hide", n === 0 || n === 7);
     $("navbar").classList.toggle("hide", n === 7);
     $("nextBtn").classList.toggle("hide", n === 0);
-    $("nextBtn").innerHTML = (n === LAST_INPUT_STEP) ? "Submit Order" : "Continue";
+    $("nextBtn").innerHTML = (n === LAST_INPUT_STEP) ? "Submit Order" : (returnTo && n === 2) ? "Back to Review" : "Continue";
     var NAMES = ["", "Your Details", "The Collection", "Delivery", "Merchandising", "Your Order", "Approval"];
     $("pct").textContent = n > 0 && n <= LAST_INPUT_STEP ? "Step " + n + " of " + LAST_INPUT_STEP + "  ·  " + NAMES[n] : "";
     $("progressBar").style.width = Math.round((n / LAST_INPUT_STEP) * 100) + "%";
@@ -1794,7 +1797,11 @@ var CONFIG = {
   $("nextBtn").addEventListener("click", function () {
     if (submitting) return;
     if (!validateStep(current)) return;
+    if (returnTo && current === 2) { var back = returnTo; returnTo = 0; show(back); return; }
     if (current < LAST_INPUT_STEP) { show(current + 1); return; }
+    /* a reorder skips straight to review, so check the details step too */
+    if (reorderMode && !validateStep(1)) { show(1); validateStep(1); return; }
+    if (reorderMode && !validateStep(2)) { show(2); validateStep(2); return; }
     submit();
   });
 
@@ -1873,14 +1880,92 @@ var CONFIG = {
     ctx.clearRect(0, 0, canvas.width, canvas.height); sigDirty = false;
     document.querySelectorAll(".bad").forEach(function (el) { el.classList.remove("bad"); });
     document.querySelectorAll(".errline.on, .alert.on").forEach(function (el) { el.classList.remove("on"); });
+    reorderMode = false; reorderPending = null; returnTo = 0;
     picks = {};
     openPicker(false);
     syncPicker();
     show(0);
   });
 
+  /* ---------- reorder from the partner portal ----------
+     The portal (same site, theclearlycollective.github.io) saves the order
+     to this browser's storage and opens this page with ?reorder=1. The form
+     fills in the partner's details and pieces and opens on the review step.
+     Nothing is submitted until the partner signs and clicks Submit Order. */
+  var reorderMode = false;
+  var reorderPending = null;   // { SKU: { qty, name } } still to place on the page
+  var returnTo = 0;
+
+  function applyReorderItems() {
+    var placed = [];
+    catalogue.forEach(function (p) {
+      var hit = reorderPending[normSku(p.sku)];
+      if (!hit) return;
+      $(p.id).value = hit.qty;
+      placed.push(p.id);
+      Object.keys(reorderPending).forEach(function (k) { if (reorderPending[k] === hit) delete reorderPending[k]; });
+    });
+    placed.forEach(revealItem);
+    if (placed.length) refresh();
+    showReorderNote();
+  }
+
+  function showReorderNote() {
+    if (!reorderMode) return;
+    var missing = [];
+    Object.keys(reorderPending || {}).forEach(function (k) {
+      var n = reorderPending[k].name; if (missing.indexOf(n) < 0) missing.push(n);
+    });
+    $("reorderNote").innerHTML = "We&rsquo;ve filled this in from " + esc(reorderFrom || "your last order") +
+      ". Change any quantities, then continue to sign and submit." +
+      (missing.length ? "<br>Not currently available to order here: " + missing.map(esc).join(", ") +
+        ". Mention it in your notes and our team will follow up." : "");
+    $("reorderNote").classList.add("on");
+  }
+
+  var reorderFrom = "";
+  function startReorder() {
+    if (!/[?&]reorder=1\b/.test(location.search)) return false;
+    var data = null;
+    try {
+      data = JSON.parse(localStorage.getItem("tcc-reorder") || "null");
+      localStorage.removeItem("tcc-reorder");
+    } catch (e) { data = null; }
+    try { history.replaceState(null, "", location.pathname); } catch (e) {}
+    if (!data || !data.items || Date.now() - Number(data.ts || 0) > 30 * 60 * 1000) return false;
+
+    reorderMode = true;
+    reorderFrom = data.from || "";
+    var d = data.details || {};
+    Object.keys(d).forEach(function (k) {
+      var el = document.querySelector('[data-key="' + k + '"]');
+      if (!el || !d[k]) return;
+      if (el.tagName === "SELECT") {
+        var opt = Array.prototype.filter.call(el.options, function (o) { return o.value.toLowerCase() === String(d[k]).toLowerCase(); })[0];
+        if (opt) el.value = opt.value;
+      } else el.value = d[k];
+    });
+
+    reorderPending = {};
+    data.items.forEach(function (i) {
+      var qty = Math.max(0, Math.min(9999, parseInt(i.qty, 10) || 0));
+      if (!qty) return;
+      var hit = { qty: qty, name: i.name || i.sku };
+      [i.sku, i.alt].forEach(function (k) { if (k) reorderPending[normSku(k)] = hit; });
+    });
+    applyReorderItems();
+
+    var needsDetails = Array.prototype.some.call(steps[1].querySelectorAll("[data-required]"), function (el) {
+      return String(el.value).trim() === "";
+    });
+    show(needsDetails ? 1 : 5);
+    return true;
+  }
+
+  $("editPieces").addEventListener("click", function () { returnTo = 5; show(2); });
+
   /* ---------- boot ---------- */
-  show(0);
+  if (!startReorder()) show(0);
   sizeCanvas();
   loadInventory();
   loadTimeline();

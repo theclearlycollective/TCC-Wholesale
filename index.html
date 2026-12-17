@@ -200,6 +200,17 @@ input.bad,select.bad,textarea.bad{border-color:var(--err)}
 .btn--ghost:hover{border-bottom-color:var(--ink)}
 .btn[disabled]{opacity:.45;cursor:not-allowed}
 
+/* pay now (PayPal) on the confirmation screen */
+.paybox{border-top:1px solid var(--ink);border-bottom:1px solid var(--line);padding:26px 0 30px;margin:0 0 30px;display:none}
+.paybox.on{display:block}
+.paybox h3{margin:0 0 12px;text-align:center}
+.paybox .payamt{font-family:var(--display);font-size:34px;text-align:center;margin:0 0 4px}
+.paybox .paynote{font-size:15px;color:var(--ink-soft);text-align:center;font-style:italic;margin:0 0 22px}
+.paybox #paypalButtons{max-width:420px;margin:0 auto}
+.paybox .paymsg{text-align:center;font-size:16px;margin:14px 0 0;display:none}
+.paybox .paymsg.on{display:block}
+.paybox .paymsg.err{color:var(--err);font-style:italic}
+
 /* navigation: step names and a hairline of progress */
 .navbar{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:18px 32px}
 .navbar .bar{position:absolute;top:-1px;left:0;height:1px;background:var(--ink);transition:width .6s ease}
@@ -436,6 +447,13 @@ input.bad,select.bad,textarea.bad{border-color:var(--err)}
         <div class="pair"><dt>Requested Delivery</dt><dd id="s_delivery"></dd></div>
       </dl>
     </div>
+    <div class="paybox" id="payBox">
+      <h3>Pay Now</h3>
+      <p class="payamt" id="payAmount"></p>
+      <p class="paynote" id="payNote"></p>
+      <div id="paypalButtons"></div>
+      <p class="paymsg" id="payMsg"></p>
+    </div>
     <p class="fieldnote center">Please keep your order reference for any correspondence.</p>
     <div class="center" style="margin-top:30px">
       <button type="button" class="btn btn--ghost" id="againBtn">Submit Another Order</button>
@@ -517,6 +535,29 @@ var CONFIG = {
                                so it is safe here. Never paste an Admin API
                                token (starts with shpat_) into this file.
      ---------------------------------------------------------------------- */
+  /* -------------------------------------------------------------------------
+     PAYPAL: PAY UP FRONT
+     After an order is submitted, the confirmation screen offers PayPal
+     (PayPal balance, cards, Pay Later where eligible). PayPal orders are
+     created and captured by Code.gs (see paypal/PayPal.gs), which holds
+     the secret; only the PUBLIC client ID goes here.
+
+     PAYPAL_CLIENT_ID     from developer.paypal.com > Apps & Credentials.
+                          Use the Sandbox ID to test, then the Live ID.
+                          Leave the placeholder to hide the Pay Now box.
+     PAYPAL_PAY_PERCENT   share of the subtotal taken now: 100 = pay in full,
+                          50 = a 50% deposit, and so on
+     PAYPAL_FEE_PERCENT   card/PayPal processing fee added on top (the terms
+                          list 3% for card payments). 0 = no fee.
+
+     The Pay Now box is not shown when any item is "price on request",
+     because the amount owed isn't known yet. Shipping is never included.
+     ---------------------------------------------------------------------- */
+  PAYPAL_CLIENT_ID: "PASTE_YOUR_PAYPAL_CLIENT_ID_HERE",
+  PAYPAL_PAY_PERCENT: 100,
+  PAYPAL_FEE_PERCENT: 0,
+  PAYPAL_CURRENCY: "USD",
+
   SHOPIFY_STORE_DOMAIN: "the-clearly-collective.myshopify.com",
   SHOPIFY_STOREFRONT_TOKEN: "51cc0f3da4095bb5c6d5f8decc275b64",
   SHOPIFY_API_VERSION: "2026-07",
@@ -1818,7 +1859,7 @@ var CONFIG = {
     $("nextBtn").innerHTML = on ? '<span class="spin"></span>Submitting…' : "Submit Order";
   }
 
-  function send(data) {
+  function send(data, fn) {
     var inAppsScript = (typeof google !== "undefined" && google.script && google.script.run);
     if (inAppsScript) {
       return new Promise(function (resolve, reject) {
@@ -1828,7 +1869,7 @@ var CONFIG = {
             (r && r.ok) ? resolve(r) : reject(new Error((r && r.error) || "Rejected by the server."));
           })
           .withFailureHandler(function (err) { reject(new Error(err && err.message ? err.message : "Server error.")); })
-          .submitOrder(data);
+          [fn || "submitOrder"](data);
       });
     }
     if (!CONFIG.APPS_SCRIPT_URL || CONFIG.APPS_SCRIPT_URL.indexOf("PASTE_") === 0) {
@@ -1861,10 +1902,96 @@ var CONFIG = {
       $("s_subtotal").textContent = money(data.subtotal);
       $("s_delivery").textContent = prettyDate(data.deliveryDate) || "Not specified";
       show(7);
+      setupPayment(data, res.orderId);
     }).catch(function (err) {
       busy(false);
       alertErr("We couldn't submit this order. Your information has not been lost. Please try again." +
         (err && err.message ? " (" + err.message + ")" : ""));
+    });
+  }
+
+  /* ---------- pay now (PayPal) ----------
+     Code.gs creates and captures the PayPal order (paypal/PayPal.gs), so the
+     PayPal secret never reaches the browser. The order reference is sent to
+     PayPal as the invoice ID, so each payment can be matched to its order. */
+  var paypalSdk = null;   // promise for the loaded SDK
+
+  function payMsg(text, isErr) {
+    var m = $("payMsg");
+    m.textContent = text || "";
+    m.classList.toggle("on", !!text);
+    m.classList.toggle("err", !!isErr);
+  }
+
+  function payAmounts(subtotal) {
+    var pct = Number(CONFIG.PAYPAL_PAY_PERCENT) || 100;
+    var base = Math.round(subtotal * Math.min(pct, 100)) / 100;
+    var fee = Math.round(base * (Number(CONFIG.PAYPAL_FEE_PERCENT) || 0)) / 100;
+    return { base: base, fee: fee, total: Math.round((base + fee) * 100) / 100, pct: Math.min(pct, 100) };
+  }
+
+  function loadPaypal() {
+    if (window.paypal && window.paypal.Buttons) return Promise.resolve(window.paypal);
+    if (paypalSdk) return paypalSdk;
+    paypalSdk = new Promise(function (resolve, reject) {
+      var s = document.createElement("script");
+      s.src = "https://www.paypal.com/sdk/js?client-id=" + encodeURIComponent(CONFIG.PAYPAL_CLIENT_ID) +
+        "&currency=" + encodeURIComponent(CONFIG.PAYPAL_CURRENCY || "USD") + "&intent=capture&components=buttons";
+      s.onload = function () { window.paypal ? resolve(window.paypal) : reject(new Error("PayPal did not load.")); };
+      s.onerror = function () { paypalSdk = null; reject(new Error("PayPal could not be reached.")); };
+      document.head.appendChild(s);
+    });
+    return paypalSdk;
+  }
+
+  function setupPayment(data, orderRef) {
+    var box = $("payBox");
+    box.classList.remove("on");
+    $("paypalButtons").innerHTML = "";
+    payMsg("");
+    if (!CONFIG.PAYPAL_CLIENT_ID || CONFIG.PAYPAL_CLIENT_ID.indexOf("PASTE_") === 0) return;
+    if (!orderRef || !(data.subtotal > 0)) return;
+    if (data.items.some(function (i) { return !(i.price > 0); })) return;   // amount owed not known yet
+
+    var amt = payAmounts(data.subtotal);
+    $("payAmount").textContent = money(amt.total);
+    $("payNote").textContent =
+      (amt.pct < 100 ? amt.pct + "% deposit on your " + money(data.subtotal) + " subtotal" : "Your order subtotal") +
+      (amt.fee > 0 ? ", plus a " + CONFIG.PAYPAL_FEE_PERCENT + "% processing fee (" + money(amt.fee) + ")" : "") +
+      ". Shipping is invoiced separately. You can also pay later from your invoice.";
+    box.classList.add("on");
+
+    loadPaypal().then(function (paypal) {
+      return paypal.Buttons({
+        style: { layout: "vertical", color: "black", shape: "rect", label: "pay" },
+        createOrder: function () {
+          payMsg("");
+          return send({
+            action: "paypalCreate", orderId: orderRef, storeName: data.storeName,
+            contactEmail: data.contactEmail, amount: amt.total.toFixed(2),
+            currency: CONFIG.PAYPAL_CURRENCY || "USD",
+            description: "Wholesale order " + orderRef + (amt.pct < 100 ? " (" + amt.pct + "% deposit)" : "")
+          }, "paypalApi").then(function (r) { return r.paypalOrderId; });
+        },
+        onApprove: function (d) {
+          payMsg("Confirming your payment…");
+          return send({ action: "paypalCapture", orderId: orderRef, paypalOrderId: d.orderID }, "paypalApi")
+            .then(function (r) {
+              if (r.status !== "COMPLETED") throw new Error("Payment status: " + (r.status || "unknown"));
+              $("paypalButtons").innerHTML = "";
+              $("payAmount").textContent = money(Number(r.amount) || amt.total) + " paid";
+              payMsg("Thank you. Your payment was received" +
+                (r.captureId ? " (PayPal reference " + r.captureId + ")" : "") + ".");
+            });
+        },
+        onCancel: function () { payMsg("Payment cancelled. You can try again or pay later from your invoice."); },
+        onError: function (err) {
+          payMsg("We couldn't complete the payment. Your order is still submitted, and you can pay from your invoice." +
+            (err && err.message ? " (" + err.message + ")" : ""), true);
+        }
+      }).render("#paypalButtons");
+    }).catch(function (err) {
+      payMsg("PayPal is unavailable right now. Your order is submitted, and you can pay from your invoice.", true);
     });
   }
 
@@ -1880,6 +2007,7 @@ var CONFIG = {
     ctx.clearRect(0, 0, canvas.width, canvas.height); sigDirty = false;
     document.querySelectorAll(".bad").forEach(function (el) { el.classList.remove("bad"); });
     document.querySelectorAll(".errline.on, .alert.on").forEach(function (el) { el.classList.remove("on"); });
+    $("payBox").classList.remove("on"); $("paypalButtons").innerHTML = ""; payMsg("");
     reorderMode = false; reorderPending = null; returnTo = 0;
     picks = {};
     openPicker(false);
